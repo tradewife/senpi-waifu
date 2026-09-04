@@ -5,6 +5,7 @@ Daily copy-trade portfolio review and rebalance using Hyperliquid user stats.
 Ported from scripts/waifu-whale-index.sh.
 """
 
+import os
 import sys
 from pathlib import Path
 
@@ -16,16 +17,76 @@ import phaux_common as sc
 from phaux_cli.runtime import acquire_command_lock, release_command_lock
 
 
+def _arena_rpc_traders(limit: int = 50):
+    """Fetch live top traders via Senpi agent-tracker RPC.
+
+    HL /info has no 'topVaults'/'leaderboard' request type (always 422),
+    and Senpi MCP discovery requires auth that currently 401s. The
+    arena-monitor Supabase edge function returns live ranking data
+    without MCP auth (same source arena.py uses).
+    Returns (entries, error_str); entries is a list of dicts or [].
+    """
+    import json as _json
+    import urllib.request
+
+    url = os.environ.get(
+        "ARENA_API_URL",
+        "https://ypofdvbavcdgseguddey.supabase.co/functions/v1/mcp-server",
+    )
+    payload = _json.dumps({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "get_leaderboard", "arguments": {"sort_by": "roi", "limit": limit}},
+    }).encode()
+    try:
+        req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            body = _json.loads(resp.read().decode() or "{}")
+        text = body["result"]["content"][0]["text"]
+        data = _json.loads(text)
+    except Exception as e:
+        return [], f"arena RPC failed: {e}"
+
+    lb = data.get("leaderboard") if isinstance(data, dict) else None
+    if not isinstance(lb, list):
+        return [], f"arena RPC unexpected shape: {str(data)[:120]}"
+
+    # Normalize RPC fields to what _score_trader / slot matching expect.
+    # RPC entries carry slug (not a wallet address) as the trader identity.
+    normalized = []
+    for e in lb:
+        if not isinstance(e, dict):
+            continue
+        roi = e.get("roi", e.get("roe", e.get("roePct", 0)))
+        if isinstance(roi, str):
+            roi = roi.rstrip("%")
+        normalized.append({
+            "address": e.get("slug", ""),
+            "slug": e.get("slug", ""),
+            "label": e.get("name", e.get("slug", "")),
+            "pnl": e.get("totalPnl", e.get("pnl", 0)),
+            "totalPnl": e.get("totalPnl", e.get("pnl", 0)),
+            "roe": roi,
+            "roePct": roi,
+            "volume": e.get("totalVolume", 0),
+            "accountValue": e.get("equity", 0),
+            "tradeCount": e.get("totalTrades", 0),
+        })
+    return normalized, None
+
+
 def _score_trader(t: dict) -> float:
     """Score a trader candidate using weighted formula.
 
-    HL vault/leaderboard entries may have different field names than Senpi.
+    HL vault/leaderboard entries may have different field names than the
+    arena RPC source, so each field falls back across both schemas.
     Fields used: pnl, roe, volume, accountValue.
     """
     pnl = float(t.get("pnl", t.get("totalPnl", 0)))
     roe = float(t.get("roe", t.get("roePct", 0)))
-    volume = float(t.get("volume", 0))
-    account_value = float(t.get("accountValue", 0))
+    volume = float(t.get("volume", t.get("totalVolume", 0)))
+    account_value = float(t.get("accountValue", t.get("equity", 0)))
 
     # Normalize to 0-100 range
     pnl_score = min(max(pnl / 100, 0), 100) if pnl > 0 else 0
@@ -60,22 +121,21 @@ def _run(dry_run: bool):
     })
     state["updatedAt"] = sc.now_iso()
 
-    # Discover top traders via HL vaults/leaderboard
-    traders_resp = sc.hl_api({"type": "topVaults", "limit": 50})
-
-    # Parse response — can be a list or a dict with nested data
-    if isinstance(traders_resp, list):
-        top = traders_resp
-    elif isinstance(traders_resp, dict):
-        if traders_resp.get("error"):
-            click.echo(f"  Top vaults API error: {traders_resp['error']}")
-            top = []
-        else:
+    # Discover top traders via arena RPC (HL /info has no topVaults type;
+    # Senpi MCP discovery auth currently 401s). HL kept as last resort.
+    top, rpc_err = _arena_rpc_traders(50)
+    if not top:
+        traders_resp = sc.hl_api({"type": "topVaults", "limit": 50})
+        if isinstance(traders_resp, list):
+            top = traders_resp
+        elif isinstance(traders_resp, dict) and not traders_resp.get("error"):
             top = traders_resp.get("vaults", traders_resp.get("data", traders_resp.get("entries", [])))
             if not isinstance(top, list):
                 top = []
-    else:
-        top = []
+        else:
+            hl_err = traders_resp.get("error", "unknown") if isinstance(traders_resp, dict) else "bad shape"
+            click.echo(f"  Top vaults API error: {hl_err} ({rpc_err})")
+            top = []
 
     if not top:
         click.echo("  No trader data available — skipping")
@@ -86,7 +146,11 @@ def _run(dry_run: bool):
 
     click.echo(f"  Discovery returned {len(top)} traders/vaults")
 
-    # Filter by minimum performance thresholds
+    # Filter by minimum performance thresholds.
+    # The $-thresholds were calibrated for HL vaults with ~$100k accounts
+    # (conservative $1000 = 1% of account). Scale by the median account
+    # value of the current pool so the same relative bar applies to the
+    # arena universe (~$1k accounts) instead of filtering out everyone.
     risk = state.get("riskTolerance", "conservative")
     min_pnl_thresholds = {
         "conservative": 1000,
@@ -94,6 +158,14 @@ def _run(dry_run: bool):
         "aggressive": 0,
     }
     min_pnl = min_pnl_thresholds.get(risk, 1000)
+    avs = sorted(
+        float(t.get("accountValue", t.get("equity", 0)))
+        for t in top if isinstance(t, dict)
+    )
+    if avs and avs[len(avs) // 2] < 100_000:
+        scale = avs[len(avs) // 2] / 100_000
+        min_pnl = min_pnl * scale
+        click.echo(f"  Risk threshold scaled for pool median equity: min PnL ${min_pnl:.2f}")
 
     allowed = [
         t for t in top
@@ -120,9 +192,16 @@ def _run(dry_run: bool):
             None,
         )
         if not trader:
-            slot["status"] = "WATCH"
             slot["watchCount"] = slot.get("watchCount", 0) + 1
-            click.echo(f"  SLOT {addr[:12]}...: WATCH (trader not found)")
+            # Slots that never match the pool after 14 consecutive checks
+            # (e.g. identity scheme changed) are retired to free capacity.
+            if slot["watchCount"] >= 14:
+                slot["status"] = "RETIRED"
+                slot["retiredAt"] = sc.now_iso()
+                click.echo(f"  SLOT {addr[:12]}...: RETIRED ({slot['watchCount']} checks unseen)")
+            else:
+                slot["status"] = "WATCH"
+                click.echo(f"  SLOT {addr[:12]}...: WATCH (trader not found)")
             continue
 
         rank = next(
